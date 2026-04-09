@@ -13,6 +13,13 @@ import hashlib
 import fnmatch
 from pathlib import Path
 from datetime import datetime
+
+
+def file_content_hash(filepath: Path) -> str:
+    """Compute content hash for a file — single source of truth for sync."""
+    content = filepath.read_text(encoding="utf-8", errors="replace").strip()
+    return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
+
 from collections import defaultdict
 
 import chromadb
@@ -78,12 +85,6 @@ SKIP_FILENAMES = {
 CHUNK_SIZE = 800  # chars per drawer
 CHUNK_OVERLAP = 100  # overlap between chunks
 MIN_CHUNK_SIZE = 50  # skip tiny chunks
-
-
-def file_content_hash(filepath: Path) -> str:
-    """Single source of truth for content hashing — used by miners and sync."""
-    content = filepath.read_text(encoding="utf-8", errors="replace").strip()
-    return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
 
 
 # =============================================================================
@@ -409,29 +410,17 @@ def get_collection(palace_path: str):
 
 
 def file_already_mined(collection, source_file: str) -> bool:
-    """Fast check: has this file been filed before and is unchanged?
-
-    Compares the stored mtime in drawer metadata against the file's current
-    mtime.  Returns False (needs re-mining) when the file has been modified
-    since it was last mined, or when no mtime was stored.
-    """
+    """Fast check: has this file been filed before?"""
     try:
         results = collection.get(where={"source_file": source_file}, limit=1)
-        if not results.get("ids"):
-            return False
-        stored_meta = results["metadatas"][0] if results.get("metadatas") else {}
-        stored_mtime = stored_meta.get("source_mtime")
-        if stored_mtime is None:
-            return False
-        current_mtime = os.path.getmtime(source_file)
-        return float(stored_mtime) == current_mtime
+        return len(results.get("ids", [])) > 0
     except Exception:
         return False
 
 
 def add_drawer(
     collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str,
-    content_hash: str = "",
+    content_hash: str = "",  # computed from content if empty
 ):
     """Add one drawer to the palace."""
     drawer_id = f"drawer_{wing}_{room}_{hashlib.md5((source_file + str(chunk_index)).encode(), usedforsecurity=False).hexdigest()[:16]}"
@@ -443,22 +432,20 @@ def add_drawer(
         "added_by": agent,
         "filed_at": datetime.now().isoformat(),
     }
-    meta["content_hash"] = content_hash or hashlib.md5(
-        content.encode(), usedforsecurity=False
-    ).hexdigest()
-    # Store file mtime so we can detect modifications later.
+    if not content_hash:
+        content_hash = hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
+    if content_hash:
+        meta["content_hash"] = content_hash
     try:
-        meta["source_mtime"] = os.path.getmtime(source_file)
-    except OSError:
-        pass
-    try:
-        collection.upsert(
+        collection.add(
             documents=[content],
             ids=[drawer_id],
             metadatas=[meta],
         )
-        return drawer_id
-    except Exception:
+        return True
+    except Exception as e:
+        if "already exists" in str(e).lower() or "duplicate" in str(e).lower():
+            return False
         raise
 
 
@@ -475,22 +462,22 @@ def process_file(
     rooms: list,
     agent: str,
     dry_run: bool,
-) -> tuple:
-    """Read, chunk, route, and file one file. Returns (drawer_count, room_name)."""
+) -> int:
+    """Read, chunk, route, and file one file. Returns drawer count."""
 
     # Skip if already filed
     source_file = str(filepath)
     if not dry_run and file_already_mined(collection, source_file):
-        return 0, None
+        return 0
 
     try:
         content = filepath.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return 0, None
+        return 0
 
     content = content.strip()
     if len(content) < MIN_CHUNK_SIZE:
-        return 0, None
+        return 0
 
     room = detect_room(filepath, content, rooms, project_path)
     chunks = chunk_text(content, source_file)
@@ -498,7 +485,7 @@ def process_file(
 
     if dry_run:
         print(f"    [DRY RUN] {filepath.name} → room:{room} ({len(chunks)} drawers)")
-        return len(chunks), room
+        return len(chunks)
 
     drawers_added = 0
     for chunk in chunks:
@@ -515,7 +502,7 @@ def process_file(
         if added:
             drawers_added += 1
 
-    return drawers_added, room
+    return drawers_added
 
 
 # =============================================================================
@@ -634,7 +621,7 @@ def mine(
     room_counts = defaultdict(int)
 
     for i, filepath in enumerate(files, 1):
-        drawers, room = process_file(
+        drawers = process_file(
             filepath=filepath,
             project_path=project_path,
             collection=collection,
@@ -647,6 +634,7 @@ def mine(
             files_skipped += 1
         else:
             total_drawers += drawers
+            room = detect_room(filepath, "", rooms, project_path)
             room_counts[room] += 1
             if not dry_run:
                 print(f"  ✓ [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
